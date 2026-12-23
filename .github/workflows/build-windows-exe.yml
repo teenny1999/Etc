@@ -8,6 +8,7 @@ on:
     paths:
       - "count_buildings_msft.py"
       - "count_buildings_msft_gui.py"
+      - "count_buildings_msft_gui_npl.py"
       - ".github/workflows/build-windows-exe.yml"
 
 permissions:
@@ -32,6 +33,9 @@ jobs:
       - name: Build windowed GUI executable
         run: pyinstaller --onefile --windowed --name count_buildings_msft_gui count_buildings_msft_gui.py
 
+      - name: Build windowed "For NPL" GUI executable
+        run: pyinstaller --onefile --windowed --name count_buildings_msft_gui_npl count_buildings_msft_gui_npl.py
+
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -39,6 +43,7 @@ jobs:
           path: |
             dist/count_buildings_msft.exe
             dist/count_buildings_msft_gui.exe
+            dist/count_buildings_msft_gui_npl.exe
 
       - name: Publish as a GitHub release
         uses: softprops/action-gh-release@v2
@@ -48,11 +53,18 @@ jobs:
           files: |
             dist/count_buildings_msft.exe
             dist/count_buildings_msft_gui.exe
+            dist/count_buildings_msft_gui_npl.exe
           body: |
             Portable Windows builds, produced automatically by this workflow.
 
-            - `count_buildings_msft_gui.exe` - desktop app: enter lat/lon/radius, see the
-              building count and a preview map with a marker + radius circle.
+            - `count_buildings_msft_gui_npl.exe` - "For NPL" desktop app: enter only
+              lat/lon (+ an editable people-per-building multiplier), click once, and
+              get a 6-row table (cumulative / in-ring / editable population) for USEPA
+              HRS Table 6-17's fixed Air pathway rings (1/4-4 miles), a 6-ring map, a
+              per-session coordinate history, and a "copy as JSON" button that copies
+              `air_pop_r1`.."air_pop_r6" fields ready to paste into HRS Quickscore Thailand.
+            - `count_buildings_msft_gui.exe` - general desktop app: enter lat/lon/radius,
+              see the building count and a preview map with a marker + radius circle.
             - `count_buildings_msft.exe` - console tool: double-click for an interactive
               prompt, or run from the command line:
               `count_buildings_msft.exe <lat> <lon> --radius 2000`

@@ -294,6 +294,104 @@ def run(
     return total_matched
 
 
+def ring_index(distance_m: float, ring_bounds) -> int | None:
+    """Index of the ring distance_m falls into (rings are mutually
+    exclusive, each upper-bound inclusive), or None if beyond the
+    outermost ring. `ring_bounds` is an ascending sequence of upper
+    bounds in meters, e.g. (400, 800, 1600)."""
+    for i, bound in enumerate(ring_bounds):
+        if distance_m <= bound:
+            return i
+    return None
+
+
+def scan_tile_rings(
+    tile_path: str, lat: float, lon: float, ring_bounds
+) -> tuple[list[int], int]:
+    """One pass over a tile: returns (count per ring, total features seen)."""
+    counts = [0] * len(ring_bounds)
+    seen = 0
+    with gzip.open(tile_path, "rt", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            seen += 1
+            try:
+                feature = json.loads(line)
+                centroid = polygon_centroid(feature["geometry"])
+                if centroid is None:
+                    continue
+                clat, clon = centroid
+                idx = ring_index(haversine_m(lat, lon, clat, clon), ring_bounds)
+                if idx is not None:
+                    counts[idx] += 1
+            except (json.JSONDecodeError, KeyError, IndexError, ZeroDivisionError):
+                continue
+            if seen % 200000 == 0:
+                print(
+                    f"\r[scan] {os.path.basename(tile_path)}: {seen:,} features scanned",
+                    end="",
+                    file=sys.stderr,
+                )
+    if seen >= 200000:
+        print("", file=sys.stderr)
+    return counts, seen
+
+
+def run_rings(
+    lat: float,
+    lon: float,
+    ring_bounds,
+    cache_dir: str,
+    dataset_links_url: str,
+) -> list[int]:
+    """Counts buildings per ring_bounds band around (lat, lon) in a single
+    pass per tile. Returns a list the same length as ring_bounds, each
+    entry the count of buildings whose centroid falls in that band
+    (mutually exclusive - not cumulative)."""
+    os.makedirs(cache_dir, exist_ok=True)
+    os.makedirs(os.path.join(cache_dir, "tiles"), exist_ok=True)
+
+    max_radius = max(ring_bounds)
+    quadkeys = quadkeys_covering_circle(lat, lon, max_radius)
+    print(
+        f"Center ({lat}, {lon}), coverage radius {max_radius} m -> "
+        f"{len(quadkeys)} tile(s): {', '.join(quadkeys)}",
+        file=sys.stderr,
+    )
+
+    links_path = load_dataset_links(dataset_links_url, cache_dir)
+    tile_urls = find_tile_urls(links_path, set(quadkeys))
+    if not tile_urls:
+        print("No dataset coverage found for this location.")
+        return [0] * len(ring_bounds)
+
+    total_counts = [0] * len(ring_bounds)
+    total_seen = 0
+    for location, url in tile_urls:
+        tile_path = cache_path_for_url(cache_dir, url)
+        label = f"{location} ({os.path.basename(url)})"
+        try:
+            download(url, tile_path, label)
+        except (urllib.error.URLError, urllib.error.HTTPError) as exc:
+            print(f"[warn] failed to download {label}: {exc}", file=sys.stderr)
+            continue
+        counts, seen = scan_tile_rings(tile_path, lat, lon, ring_bounds)
+        total_seen += seen
+        for i, c in enumerate(counts):
+            total_counts[i] += c
+        print(f"[scan] {label}: {seen:,} buildings scanned", file=sys.stderr)
+
+    print(f"lat: {lat}")
+    print(f"lon: {lon}")
+    print(f"tiles_used: {len(tile_urls)}")
+    print(f"buildings_scanned: {total_seen}")
+    for i, count in enumerate(total_counts):
+        print(f"ring[{i}]: {count}")
+    return total_counts
+
+
 def interactive_session() -> None:
     print("=== นับอาคารจาก Microsoft GlobalMLBuildingFootprints ===")
     print("ข้อมูล footprint อาจต้องดาวน์โหลดไทล์ขนาดหลายสิบ-หลายร้อย MB ในการค้นหาครั้งแรกของแต่ละพื้นที่")
