@@ -2,14 +2,17 @@
 """
 "For NPL" GUI: a one-click variant of the building counter tailored to
 USEPA HRS Rule Table 6-17 "Population Factor Value" distance rings for the
-Air Migration pathway (1/4, 1/2, 1, 2, 3, 4 miles, converted to meters).
+Air Migration pathway (1/4, 1/2, 1, 2, 3, 4 miles, converted to meters),
+plus a fixed 1 km check for the Soil Exposure pathway's se_near_pop1 field
+(a plain cumulative count, not one of the 6 mutually-exclusive rings).
 
 Enter only a coordinate (and an editable people-per-building multiplier);
-the tool runs all 6 fixed-radius rings in a single pass over the Microsoft
+the tool runs all 7 fixed radii in a single pass over the Microsoft
 GlobalMLBuildingFootprints tile, shows cumulative/in-ring/estimated
-population per ring (population is further hand-editable), and can copy
-the population values as ready-to-paste "air_pop_r1".."air_pop_r6" JSON
-fields for the HRS Quickscore Thailand tool.
+population per row (population is further hand-editable), and can copy
+the population values as ready-to-paste "se_near_pop1" and
+"air_pop_r1".."air_pop_r6" JSON fields for the HRS Quickscore Thailand
+tool.
 
 Reuses the tile-fetch/map-layer helpers from count_buildings_msft_gui.py
 and the download/scan core from count_buildings_msft.py unchanged.
@@ -30,7 +33,7 @@ from PIL import Image, ImageDraw, ImageTk
 from count_buildings_msft import (
     DEFAULT_CACHE_DIR,
     DEFAULT_DATASET_LINKS_URL,
-    run_rings,
+    run_rings_and_radii,
 )
 from count_buildings_msft_gui import (
     DEFAULT_LAYER,
@@ -73,6 +76,18 @@ RING_COLORS_HEX = (
 )
 DEFAULT_PEOPLE_PER_BUILDING = 3.0
 
+# A fixed, non-editable 1 km check for HRS Soil Exposure's se_near_pop1
+# field - a plain cumulative count (not one of the 6 mutually-exclusive
+# rings above, since 1000 m doesn't land on any of their boundaries).
+EXTRA_RADIUS_M = 1000
+EXTRA_RADIUS_LABEL = "1 \u0e01\u0e21. (\u0e2a\u0e33\u0e2b\u0e23\u0e31\u0e1a SE)"
+EXTRA_JSON_KEY = "se_near_pop1"
+EXTRA_COLOR_HEX = "#7f7f7f"  # neutral gray, distinct from the 6 ring colors
+
+# Display order of the table/map rows: the 1 km row sits between the
+# 0.4-0.8 km and 0.8-1.6 km rings, matching where 1000 m actually falls.
+ROW_ORDER = ("ring0", "ring1", "extra", "ring2", "ring3", "ring4", "ring5")
+
 
 def hex_to_rgba(hex_color: str, alpha: int = 230) -> tuple[int, int, int, int]:
     hex_color = hex_color.lstrip("#")
@@ -81,11 +96,15 @@ def hex_to_rgba(hex_color: str, alpha: int = 230) -> tuple[int, int, int, int]:
 
 
 def build_multi_ring_map_image(
-    lat: float, lon: float, radii, cache_dir: str, layer: str = DEFAULT_LAYER
+    lat: float,
+    lon: float,
+    radii,
+    colors,
+    cache_dir: str,
+    layer: str = DEFAULT_LAYER,
 ) -> Image.Image:
     """Like build_map_image in count_buildings_msft_gui, but draws one
-    circle per radius in `radii` instead of a single ring, each in its own
-    color from RING_COLORS_HEX (same order)."""
+    circle per (radius, color) pair instead of a single ring."""
     max_radius = max(radii)
     zoom = choose_zoom(lat, max_radius, MAP_PX)
     center_x, center_y = lonlat_to_pixel(lat, lon, zoom)
@@ -111,7 +130,7 @@ def build_multi_ring_map_image(
     cx, cy = MAP_PX / 2, MAP_PX / 2
     mpp = meters_per_pixel(lat, zoom)
     # Draw from outermost to innermost so the small rings stay legible on top.
-    for radius_m, color_hex in reversed(list(zip(radii, RING_COLORS_HEX))):
+    for radius_m, color_hex in reversed(list(zip(radii, colors))):
         radius_px = radius_m / mpp
         draw.ellipse(
             [cx - radius_px, cy - radius_px, cx + radius_px, cy + radius_px],
@@ -140,8 +159,31 @@ def build_multi_ring_map_image(
     return composite.convert("RGB")
 
 
+# All 7 radii/colors together, for the map overlay (order doesn't matter
+# here since build_multi_ring_map_image always draws outermost-first).
+ALL_RADII_M = NPL_RADII_M + (EXTRA_RADIUS_M,)
+ALL_COLORS_HEX = RING_COLORS_HEX + (EXTRA_COLOR_HEX,)
+
+
 def history_key(lat: float, lon: float) -> tuple[float, float]:
     return round(lat, 6), round(lon, 6)
+
+
+def display_rows(ring_counts, cumulative, extra_counts) -> tuple[list[int], list[int]]:
+    """Returns (cumulative, in-row) values in ROW_ORDER's display order.
+    The extra (1 km) row uses its own cumulative count directly for both
+    columns - it is not part of the ring_counts exclusive partition."""
+    cum_display = []
+    inrow_display = []
+    for token in ROW_ORDER:
+        if token == "extra":
+            cum_display.append(extra_counts[0])
+            inrow_display.append(extra_counts[0])
+        else:
+            idx = int(token[4:])
+            cum_display.append(cumulative[idx])
+            inrow_display.append(ring_counts[idx])
+    return cum_display, inrow_display
 
 
 class NPLApp:
@@ -189,7 +231,7 @@ class NPLApp:
         self.run_button.grid(row=0, column=6)
 
         self.status_var = tk.StringVar(
-            value="\u0e01\u0e23\u0e2d\u0e01\u0e1e\u0e34\u0e01\u0e31\u0e14\u0e41\u0e25\u0e49\u0e27\u0e01\u0e14 \u201c\u0e04\u0e49\u0e19\u0e2b\u0e32\u201d \u2014 \u0e23\u0e30\u0e1a\u0e1a\u0e08\u0e30\u0e04\u0e49\u0e19\u0e2b\u0e32 6 \u0e23\u0e31\u0e28\u0e21\u0e35\u0e2d\u0e31\u0e15\u0e42\u0e19\u0e21\u0e31\u0e15\u0e34"
+            value="\u0e01\u0e23\u0e2d\u0e01\u0e1e\u0e34\u0e01\u0e31\u0e14\u0e41\u0e25\u0e49\u0e27\u0e01\u0e14 \u201c\u0e04\u0e49\u0e19\u0e2b\u0e32\u201d \u2014 \u0e23\u0e30\u0e1a\u0e1a\u0e08\u0e30\u0e04\u0e49\u0e19\u0e2b\u0e32 7 \u0e23\u0e31\u0e28\u0e21\u0e35\u0e2d\u0e31\u0e15\u0e42\u0e19\u0e21\u0e31\u0e15\u0e34"
         )
         ttk.Label(self.root, textvariable=self.status_var, foreground="#555").pack(
             side="top", anchor="w", padx=8
@@ -202,7 +244,7 @@ class NPLApp:
         left = ttk.Frame(body)
         left.pack(side="left", fill="y", padx=(0, 8))
 
-        map_frame = ttk.LabelFrame(left, text="\u0e41\u0e1c\u0e19\u0e17\u0e35\u0e48 (6 \u0e27\u0e07\u0e23\u0e31\u0e28\u0e21\u0e35)")
+        map_frame = ttk.LabelFrame(left, text="\u0e41\u0e1c\u0e19\u0e17\u0e35\u0e48 (7 \u0e27\u0e07\u0e23\u0e31\u0e28\u0e21\u0e35)")
         map_frame.pack(side="top")
 
         layer_row = ttk.Frame(map_frame)
@@ -260,12 +302,19 @@ class NPLApp:
         self.cumulative_vars: list[tk.StringVar] = []
         self.inring_vars: list[tk.StringVar] = []
         self.population_vars: list[tk.StringVar] = []
-        for i, ring_label in enumerate(NPL_RING_LABELS):
-            swatch = tk.Frame(table_frame, width=14, height=14, background=RING_COLORS_HEX[i])
+        self.row_tokens = list(ROW_ORDER)
+        for i, token in enumerate(self.row_tokens):
+            if token == "extra":
+                row_label, row_color = EXTRA_RADIUS_LABEL, EXTRA_COLOR_HEX
+            else:
+                ring_idx = int(token[4:])
+                row_label, row_color = NPL_RING_LABELS[ring_idx], RING_COLORS_HEX[ring_idx]
+
+            swatch = tk.Frame(table_frame, width=14, height=14, background=row_color)
             swatch.grid(row=i + 1, column=0, padx=(8, 2), pady=2)
             swatch.grid_propagate(False)
 
-            ttk.Label(table_frame, text=ring_label).grid(
+            ttk.Label(table_frame, text=row_label).grid(
                 row=i + 1, column=1, sticky="w", padx=4, pady=2
             )
 
@@ -297,7 +346,7 @@ class NPLApp:
             self.population_vars.append(pop_var)
 
         copy_row = ttk.Frame(table_frame)
-        copy_row.grid(row=len(NPL_RING_LABELS) + 1, column=0, columnspan=5, sticky="w", padx=8, pady=(4, 6))
+        copy_row.grid(row=len(self.row_tokens) + 1, column=0, columnspan=5, sticky="w", padx=8, pady=(4, 6))
         self.copy_button = ttk.Button(
             copy_row,
             text="\u0e04\u0e31\u0e14\u0e25\u0e2d\u0e01\u0e40\u0e1b\u0e47\u0e19\u0e1f\u0e34\u0e25\u0e14\u0e4c JSON",
@@ -426,7 +475,7 @@ class NPLApp:
     def _worker(self, lat: float, lon: float, ppb: float) -> None:
         try:
             map_image = build_multi_ring_map_image(
-                lat, lon, NPL_RADII_M, DEFAULT_CACHE_DIR, self.current_layer
+                lat, lon, ALL_RADII_M, ALL_COLORS_HEX, DEFAULT_CACHE_DIR, self.current_layer
             )
             self.map_queue.put(("map", map_image))
         except Exception as exc:  # noqa: BLE001 - surface it, don't crash the thread
@@ -436,11 +485,14 @@ class NPLApp:
         old_stdout, old_stderr = sys.stdout, sys.stderr
         sys.stdout = sys.stderr = QueueWriter(self.log_queue)
         try:
-            ring_counts = run_rings(
-                lat, lon, NPL_RADII_M, DEFAULT_CACHE_DIR, DEFAULT_DATASET_LINKS_URL
+            ring_counts, extra_counts = run_rings_and_radii(
+                lat, lon, NPL_RADII_M, (EXTRA_RADIUS_M,),
+                DEFAULT_CACHE_DIR, DEFAULT_DATASET_LINKS_URL,
             )
             cumulative = list(itertools.accumulate(ring_counts))
-            self.map_queue.put(("done", (lat, lon, ppb, ring_counts, cumulative, map_image)))
+            self.map_queue.put(
+                ("done", (lat, lon, ppb, ring_counts, cumulative, extra_counts, map_image))
+            )
         except Exception as exc:  # noqa: BLE001 - report it in the UI, don't crash the thread
             self.map_queue.put(("error", str(exc)))
         finally:
@@ -457,7 +509,7 @@ class NPLApp:
     def _refresh_map_only(self, lat: float, lon: float) -> None:
         try:
             map_image = build_multi_ring_map_image(
-                lat, lon, NPL_RADII_M, DEFAULT_CACHE_DIR, self.current_layer
+                lat, lon, ALL_RADII_M, ALL_COLORS_HEX, DEFAULT_CACHE_DIR, self.current_layer
             )
             self.map_queue.put(("map", map_image))
             if self.current_key in self.history:
@@ -466,12 +518,20 @@ class NPLApp:
             self.log_queue.put(f"[\u0e41\u0e1c\u0e19\u0e17\u0e35\u0e48] \u0e42\u0e2b\u0e25\u0e14\u0e41\u0e1c\u0e19\u0e17\u0e35\u0e48\u0e44\u0e21\u0e48\u0e2a\u0e33\u0e40\u0e23\u0e47\u0e08: {exc}\n")
 
     # --------------------------------------------------------------- JSON --
+    @staticmethod
+    def _clean_number(value: str) -> str:
+        value = value.strip()
+        return value if value not in ("", "-") else "0"
+
+    def _var_for_token(self, token: str, var_list: list[tk.StringVar]) -> tk.StringVar:
+        return var_list[self.row_tokens.index(token)]
+
     def on_copy_json(self) -> None:
-        lines = []
-        for key, var in zip(NPL_JSON_KEYS, self.population_vars):
-            value = var.get().strip()
-            if value in ("", "-"):
-                value = "0"
+        lines = [
+            f'"{EXTRA_JSON_KEY}": "{self._clean_number(self._var_for_token("extra", self.population_vars).get())}"'
+        ]
+        for i, key in enumerate(NPL_JSON_KEYS):
+            value = self._clean_number(self._var_for_token(f"ring{i}", self.population_vars).get())
             lines.append(f'"{key}": "{value}"')
         self.root.clipboard_clear()
         self.root.clipboard_append(",\n".join(lines))
@@ -494,9 +554,12 @@ class NPLApp:
         self.lat_var.set(str(entry["lat"]))
         self.lon_var.set(str(entry["lon"]))
         self.people_per_building_var.set(str(entry["people_per_building"]))
-        for i in range(len(NPL_RING_LABELS)):
-            self.cumulative_vars[i].set(f"{entry['cumulative'][i]:,}")
-            self.inring_vars[i].set(f"{entry['ring_counts'][i]:,}")
+        cum_display, inrow_display = display_rows(
+            entry["ring_counts"], entry["cumulative"], entry["extra_counts"]
+        )
+        for i in range(len(self.row_tokens)):
+            self.cumulative_vars[i].set(f"{cum_display[i]:,}")
+            self.inring_vars[i].set(f"{inrow_display[i]:,}")
             self.population_vars[i].set(entry["population"][i])
         if entry.get("map_image") is not None:
             photo = ImageTk.PhotoImage(entry["map_image"])
@@ -522,12 +585,13 @@ class NPLApp:
                     self.map_label.configure(image=photo)
                     self.map_label.image = photo
                 elif kind == "done":
-                    lat, lon, ppb, ring_counts, cumulative, map_image = payload
-                    population = [round(c * ppb) for c in ring_counts]
-                    for i in range(len(NPL_RING_LABELS)):
-                        self.cumulative_vars[i].set(f"{cumulative[i]:,}")
-                        self.inring_vars[i].set(f"{ring_counts[i]:,}")
-                        self.population_vars[i].set(str(population[i]))
+                    lat, lon, ppb, ring_counts, cumulative, extra_counts, map_image = payload
+                    cum_display, inrow_display = display_rows(ring_counts, cumulative, extra_counts)
+                    population_display = [round(c * ppb) for c in inrow_display]
+                    for i in range(len(self.row_tokens)):
+                        self.cumulative_vars[i].set(f"{cum_display[i]:,}")
+                        self.inring_vars[i].set(f"{inrow_display[i]:,}")
+                        self.population_vars[i].set(str(population_display[i]))
 
                     key = history_key(lat, lon)
                     is_new = key not in self.history
@@ -537,7 +601,8 @@ class NPLApp:
                         "people_per_building": ppb,
                         "ring_counts": ring_counts,
                         "cumulative": cumulative,
-                        "population": [str(p) for p in population],
+                        "extra_counts": extra_counts,
+                        "population": [str(p) for p in population_display],
                         "map_image": map_image,
                     }
                     if is_new:

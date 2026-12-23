@@ -392,6 +392,107 @@ def run_rings(
     return total_counts
 
 
+def scan_tile_rings_and_radii(
+    tile_path: str, lat: float, lon: float, ring_bounds, extra_radii
+) -> tuple[list[int], list[int], int]:
+    """Like scan_tile_rings, but also tallies an independent cumulative
+    count for each radius in `extra_radii` (total buildings within that
+    radius - unrelated to the ring_bounds partition, so these can overlap
+    a ring boundary, e.g. a 1 km check alongside 800/1600 m ring bounds)."""
+    ring_counts = [0] * len(ring_bounds)
+    extra_counts = [0] * len(extra_radii)
+    seen = 0
+    with gzip.open(tile_path, "rt", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            seen += 1
+            try:
+                feature = json.loads(line)
+                centroid = polygon_centroid(feature["geometry"])
+                if centroid is None:
+                    continue
+                clat, clon = centroid
+                d = haversine_m(lat, lon, clat, clon)
+                idx = ring_index(d, ring_bounds)
+                if idx is not None:
+                    ring_counts[idx] += 1
+                for i, r in enumerate(extra_radii):
+                    if d <= r:
+                        extra_counts[i] += 1
+            except (json.JSONDecodeError, KeyError, IndexError, ZeroDivisionError):
+                continue
+            if seen % 200000 == 0:
+                print(
+                    f"\r[scan] {os.path.basename(tile_path)}: {seen:,} features scanned",
+                    end="",
+                    file=sys.stderr,
+                )
+    if seen >= 200000:
+        print("", file=sys.stderr)
+    return ring_counts, extra_counts, seen
+
+
+def run_rings_and_radii(
+    lat: float,
+    lon: float,
+    ring_bounds,
+    extra_radii,
+    cache_dir: str,
+    dataset_links_url: str,
+) -> tuple[list[int], list[int]]:
+    """Like run_rings, but also returns a cumulative (not ring-exclusive)
+    count for each radius in extra_radii, computed in the same pass."""
+    os.makedirs(cache_dir, exist_ok=True)
+    os.makedirs(os.path.join(cache_dir, "tiles"), exist_ok=True)
+
+    max_radius = max(max(ring_bounds), max(extra_radii) if extra_radii else 0)
+    quadkeys = quadkeys_covering_circle(lat, lon, max_radius)
+    print(
+        f"Center ({lat}, {lon}), coverage radius {max_radius} m -> "
+        f"{len(quadkeys)} tile(s): {', '.join(quadkeys)}",
+        file=sys.stderr,
+    )
+
+    links_path = load_dataset_links(dataset_links_url, cache_dir)
+    tile_urls = find_tile_urls(links_path, set(quadkeys))
+    if not tile_urls:
+        print("No dataset coverage found for this location.")
+        return [0] * len(ring_bounds), [0] * len(extra_radii)
+
+    total_ring_counts = [0] * len(ring_bounds)
+    total_extra_counts = [0] * len(extra_radii)
+    total_seen = 0
+    for location, url in tile_urls:
+        tile_path = cache_path_for_url(cache_dir, url)
+        label = f"{location} ({os.path.basename(url)})"
+        try:
+            download(url, tile_path, label)
+        except (urllib.error.URLError, urllib.error.HTTPError) as exc:
+            print(f"[warn] failed to download {label}: {exc}", file=sys.stderr)
+            continue
+        ring_counts, extra_counts, seen = scan_tile_rings_and_radii(
+            tile_path, lat, lon, ring_bounds, extra_radii
+        )
+        total_seen += seen
+        for i, c in enumerate(ring_counts):
+            total_ring_counts[i] += c
+        for i, c in enumerate(extra_counts):
+            total_extra_counts[i] += c
+        print(f"[scan] {label}: {seen:,} buildings scanned", file=sys.stderr)
+
+    print(f"lat: {lat}")
+    print(f"lon: {lon}")
+    print(f"tiles_used: {len(tile_urls)}")
+    print(f"buildings_scanned: {total_seen}")
+    for i, count in enumerate(total_ring_counts):
+        print(f"ring[{i}]: {count}")
+    for i, count in enumerate(total_extra_counts):
+        print(f"extra_radius[{i}]: {count}")
+    return total_ring_counts, total_extra_counts
+
+
 def interactive_session() -> None:
     print("=== นับอาคารจาก Microsoft GlobalMLBuildingFootprints ===")
     print("ข้อมูล footprint อาจต้องดาวน์โหลดไทล์ขนาดหลายสิบ-หลายร้อย MB ในการค้นหาครั้งแรกของแต่ละพื้นที่")
